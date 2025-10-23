@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Syncthing Selective Sync Manager</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom styles for better mobile experience and aesthetics */
+        body { font-family: 'Inter', sans-serif; background-color: #f4f7f9; }
+        .card { box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05); }
+        .file-item { transition: background-color 0.15s; }
+        .file-item:hover { background-color: #eef2ff; }
+        .loading-overlay { background-color: rgba(255, 255, 255, 0.8); z-index: 1000; }
+        .loader { border-top-color: #6366f1; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        .loader {
+            border: 4px solid #f3f3f3; /* Light grey */
+            border-top: 4px solid #6366f1; /* Blue */
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 2s linear infinite;
+        }
+    </style>
+</head>
+<body class="p-4 md:p-8 min-h-screen">
+
+    <div id="app" class="max-w-4xl mx-auto">
+        <h1 class="text-3xl font-extrabold text-gray-800 mb-6 border-b-4 border-indigo-500 pb-2">Selective Sync Manager</h1>
+        <p class="text-gray-600 mb-6">Use this tool to visually select which files and folders to synchronize by managing your Syncthing folder's `.stignore` file.</p>
+
+        <!-- Configuration Panel -->
+        <div id="config-panel" class="card bg-white p-6 rounded-xl mb-8">
+            <h2 class="text-xl font-semibold text-indigo-700 mb-4">Connection Settings</h2>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                    <label for="apiUrl" class="block text-sm font-medium text-gray-700">Syncthing GUI URL (e.g., http://127.0.0.1:8384)</label>
+                    <input type="url" id="apiUrl" value="http://127.0.0.1:8384" class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border">
+                </div>
+                <div>
+                    <label for="apiKey" class="block text-sm font-medium text-gray-700">API Key (X-API-Key)</label>
+                    <input type="text" id="apiKey" placeholder="Enter your Syncthing API Key" class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border">
+                </div>
+                <div>
+                    <label for="folderSelect" class="block text-sm font-medium text-gray-700">Shared Folder ID</label>
+                    <select id="folderSelect" class="mt-1 block w-full rounded-lg border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border bg-white disabled:bg-gray-100">
+                        <option value="" disabled selected>Loading folders...</option>
+                    </select>
+                </div>
+            </div>
+            <div class="mt-6 flex justify-end">
+                <button onclick="initApp()" class="px-6 py-2 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 transition duration-150 ease-in-out">
+                    Connect & Load Folder
+                </button>
+            </div>
+        </div>
+
+        <!-- File Browser and Manager -->
+        <div id="manager-panel" class="card bg-white p-6 rounded-xl relative hidden">
+            <h2 class="text-xl font-semibold text-gray-800 mb-4 flex justify-between items-center">
+                <span>Folder: <span id="currentFolderName" class="text-indigo-600"></span></span>
+                <span id="currentPath" class="text-sm font-normal text-gray-500">Path: /</span>
+            </h2>
+
+            <div id="file-list-container" class="border border-gray-200 rounded-lg overflow-hidden min-h-[300px]">
+                <!-- File items will be injected here -->
+            </div>
+
+            <div class="mt-6 flex justify-between items-center">
+                <button onclick="saveChanges()" id="saveButton" class="px-6 py-3 bg-green-600 text-white font-bold rounded-lg hover:bg-green-700 focus:outline-none focus:ring-2 focus:ring-green-500 focus:ring-offset-2 transition duration-150 ease-in-out disabled:bg-gray-400">
+                    <span id="saveText">Save Changes to .stignore</span>
+                </button>
+                <div id="statusMessage" class="text-sm text-gray-600 font-medium"></div>
+            </div>
+        </div>
+
+        <!-- Error/Loading Modal -->
+        <div id="loading-modal" class="loading-overlay fixed inset-0 flex items-center justify-center hidden">
+            <div class="flex flex-col items-center bg-white p-8 rounded-lg shadow-2xl">
+                <div class="loader ease-linear rounded-full border-4 border-t-4 border-gray-200 h-12 w-12 mb-4"></div>
+                <p id="loadingText" class="text-indigo-600 font-semibold">Connecting to Syncthing...</p>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Global variables for configuration
+        let API_URL = '';
+        let API_KEY = '';
+        let FOLDER_ID = '';
+        let FOLDER_PATH = '/'; // Current directory path being viewed
+        let INCLUDE_PATTERNS = new Set(); // Stores paths to be included (e.g., 'path/to/rom.zip')
+        let gameCache = {}; // Client-side cache for game metadata to prevent re-fetching
+
+        // Utility function to show/hide loading modal
+        const showLoading = (text = 'Loading...') => {
+            document.getElementById('loadingText').textContent = text;
+            document.getElementById('loading-modal').classList.remove('hidden');
+            document.getElementById('saveButton').disabled = true;
+        };
+        const hideLoading = () => {
+            document.getElementById('loading-modal').classList.add('hidden');
+            document.getElementById('saveButton').disabled = false;
+        };
+
+        // Utility for Syncthing API calls with built-in error handling
+        async function syncthingFetch(endpoint, method = 'GET', body = null) {
+            const url = `${API_URL}/rest/${endpoint}`;
+            const headers = { 'X-API-Key': API_KEY };
+            if (body) {
+                headers['Content-Type'] = 'application/json';
+            }
+
+            const config = { method, headers };
+            if (body) {
+                config.body = JSON.stringify(body);
+            }
+
+            try {
+                const response = await fetch(url, config);
+                if (!response.ok) {
+                    throw new Error(`API Error: ${response.status} - ${response.statusText}`);
+                }
+                // Handle 200/204 responses
+                return response.json().catch(() => ({ success: true }));
+            } catch (error) {
+                console.error('Syncthing Fetch Error:', error);
+                document.getElementById('statusMessage').innerHTML = `<span class="text-red-600">Error: ${error.message} (Check URL/Key/CORS)</span>`;
+                hideLoading();
+                return null;
+            }
+        }
+
+        // --- 1. INITIALIZATION AND FOLDER LISTING ---
+
+        async function initApp() {
+            API_URL = document.getElementById('apiUrl').value.trim().replace(/\/$/, '');
+            API_KEY = document.getElementById('apiKey').value.trim();
+
+            if (!API_URL || !API_KEY) {
+                document.getElementById('statusMessage').innerHTML = '<span class="text-red-600">Please enter the Syncthing URL and API Key.</span>';
+                return;
+            }
+
+            showLoading('Connecting and fetching folder list...');
+
+            const folderSelect = document.getElementById('folderSelect');
+            folderSelect.innerHTML = '';
+            folderSelect.disabled = true;
+
+            const config = await syncthingFetch('config/folders');
+
+            if (config && Array.isArray(config)) {
+                config.forEach(folder => {
+                    const option = document.createElement('option');
+                    option.value = folder.id;
+                    option.textContent = `${folder.label} (${folder.id})`;
+                    folderSelect.appendChild(option);
+                });
+
+                if (config.length > 0) {
+                    folderSelect.value = config[0].id;
+                    FOLDER_ID = config[0].id;
+                    // Extract folder name from the label/ID combo
+                    const selectedLabel = config[0].label;
+                    document.getElementById('currentFolderName').textContent = selectedLabel;
+                    document.getElementById('manager-panel').classList.remove('hidden');
+                    folderSelect.disabled = false;
+                    await loadFolder();
+                } else {
+                    document.getElementById('statusMessage').innerHTML = '<span class="text-yellow-600">No shared folders found.</span>';
+                }
+            } else if (config) {
+                document.getElementById('statusMessage').innerHTML = '<span class="text-red-600">Failed to parse folder configuration.</span>';
+            }
+            hideLoading();
+        }
+
+        // Event listener for folder change
+        document.getElementById('folderSelect').addEventListener('change', async (e) => {
+            FOLDER_ID = e.target.value;
+            const selectedOption = e.target.options[e.target.selectedIndex];
+            // Get the label (e.g. "Games (roms)") and display it
+            document.getElementById('currentFolderName').textContent = selectedOption.textContent.split('(')[0].trim();
+            FOLDER_PATH = '/';
+            await loadFolder();
+        });
+
+
+        // --- 2. FILE/IGNORE PATTERN MANAGEMENT ---
+
+        async function loadFolder() {
+            showLoading(`Loading contents and sync status for ${FOLDER_ID}...`);
+            await loadIgnorePatterns(); // Load the current state first
+            await fetchFolderContents(FOLDER_PATH);
+            hideLoading();
+        }
+
+        /** Fetches current .stignore patterns and populates INCLUDE_PATTERNS Set */
+        async function loadIgnorePatterns() {
+            INCLUDE_PATTERNS.clear();
+            const ignoresData = await syncthingFetch(`db/ignores?folder=${FOLDER_ID}`);
+            
+            if (ignoresData && ignoresData.ignore) {
+                // Filter for explicit includes (!patterns) and populate the set
+                ignoresData.ignore.forEach(pattern => {
+                    pattern = pattern.trim();
+                    if (pattern.startsWith('!')) {
+                        // Remove '!' and trim any prefix like / that Syncthing adds to rooted patterns
+                        const filePath = pattern.substring(1).replace(/^\//, '');
+                        if (filePath && filePath !== '*') {
+                            INCLUDE_PATTERNS.add(filePath);
+                        }
+                    }
+                });
+            }
+        }
+
+        /** Fetches the file and directory listing for the current path */
+        async function fetchFolderContents(path) {
+            document.getElementById('currentPath').textContent = `Path: ${path}`;
+            FOLDER_PATH = path;
+            const container = document.getElementById('file-list-container');
+            container.innerHTML = '';
+
+            const data = await syncthingFetch(`db/browse?folder=${FOLDER_ID}&path=${encodeURIComponent(path)}`);
+            if (!data || !Array.isArray(data)) return;
+
+            // 1. Add 'Go Up' entry if not at root
+            if (path !== '/') {
+                container.appendChild(createFileItem('..', 'Up Directory', path));
+            }
+
+            // 2. Add File/Directory entries
+            // Sort directories first, then files, then alphabetically
+            data.sort((a, b) => (b.type === 'directory' ? 1 : 0) - (a.type === 'directory' ? 1 : 0) || a.name.localeCompare(b.name));
+
+            data.forEach(item => {
+                if (item.name === '.stignore' || item.name === '.stversions' || item.name === '.stfolder') return;
+                
+                // Construct the full path relative to the folder root
+                const fullPath = (path === '/' ? '' : path.substring(1) + '/') + item.name;
+                container.appendChild(createFileItem(item.name, item.type, fullPath));
+            });
+        }
+
+        /** Helper to create the visual HTML item for a file/folder */
+        function createFileItem(name, type, fullPath) {
+            const isDir = type === 'directory' || name === '..';
+            const itemElement = document.createElement('div');
+            const itemKey = fullPath; // Use fullPath as the key for cache/patterns
+            
+            // Check if the current item is in the INCLUDE_PATTERNS set
+            let isIncluded = INCLUDE_PATTERNS.has(itemKey) || (isDir && Array.from(INCLUDE_PATTERNS).some(p => p.startsWith(itemKey + '/')));
+            
+            // Special case for '..' (Go Up)
+            if (name === '..') {
+                const parentPath = FOLDER_PATH.substring(0, FOLDER_PATH.lastIndexOf('/', FOLDER_PATH.length - 2) + 1); // Calculate parent path correctly
+                const targetPath = parentPath === '' ? '/' : parentPath;
+
+                itemElement.className = 'file-item p-3 flex items-center justify-between border-b cursor-pointer bg-gray-50 hover:bg-gray-100';
+                itemElement.innerHTML = `
+                    <div class="flex items-center space-x-3" onclick="navigate('${targetPath}')">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 15l-4-4m0 0l4-4m-4 4h7a6 6 0 016 6v2" />
+                        </svg>
+                        <span class="font-medium text-gray-700 italic">.. (Go Up)</span>
+                    </div>
+                `;
+                return itemElement;
+            }
+
+
+            itemElement.className = 'file-item p-3 border-b';
+            
+            // Decide icon
+            const icon = isDir 
+                ? `<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 text-indigo-500" viewBox="0 0 20 20" fill="currentColor"><path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z" /></svg>` 
+                : `<svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 text-gray-400" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4z" clip-rule="evenodd" /></svg>`;
+
+            let gameInfoHtml = '';
+            if (isDir && gameCache[itemKey]) {
+                const game = gameCache[itemKey];
+                gameInfoHtml = `
+                    <div class="flex mt-2 p-3 bg-gray-50 rounded-lg border border-gray-200">
+                        <img src="${game.coverUrl}" alt="${game.title} Cover" class="w-16 h-20 object-cover rounded shadow-md mr-4" 
+                             onerror="this.onerror=null; this.src='https://placehold.co/64x80/d1d5db/4b5563?text=No+Cover';" />
+                        <div class="flex-grow">
+                            <p class="font-bold text-sm text-indigo-700">${game.title}</p>
+                            <p class="text-xs text-gray-600 mt-1 line-clamp-3">${game.summary}</p>
+                            <span class="text-xs text-green-500 mt-1 block">Data from IGDB Proxy.</span>
+                        </div>
+                    </div>
+                `;
+            } else if (isDir && name.length > 3) {
+                 // Only show search button for folders that are not currently in the cache
+                 gameInfoHtml = `
+                    <button class="text-xs text-indigo-500 hover:text-indigo-700 underline mt-2" onclick="fetchGameInfo('${itemKey}', '${name}')" id="search-${itemKey.replace(/[^a-zA-Z0-9]/g, '_')}">
+                        Search IGDB for Info
+                    </button>
+                 `;
+            }
+
+
+            itemElement.innerHTML = `
+                <div class="flex justify-between items-start">
+                    <div class="flex items-center space-x-3 ${isDir ? 'cursor-pointer' : ''}" onclick="${isDir ? `Maps('${FOLDER_PATH}${name}/')` : ''}">
+                        ${icon}
+                        <span class="text-gray-800 ${isDir ? 'font-semibold' : 'font-normal'}">${name}</span>
+                    </div>
+                    <label class="flex items-center cursor-pointer flex-shrink-0">
+                        <input type="checkbox" data-path="${itemKey}" data-type="${type}" ${isIncluded ? 'checked' : ''} onchange="toggleInclusion(this, '${itemKey}', '${type}')" 
+                               class="h-5 w-5 text-indigo-600 border-gray-300 rounded focus:ring-indigo-500">
+                        <span class="ml-2 text-sm text-gray-600">${isIncluded ? 'Sync' : 'Ignore'}</span>
+                    </label>
+                </div>
+                ${gameInfoHtml}
+            `;
+            return itemElement;
+        }
+
+        // --- 3. UI INTERACTIONS & IGDB PROXY CALL ---
+
+        function navigate(targetPath) {
+            // Syncthing browse API expects path without leading or trailing slash for non-root
+            const apiPath = targetPath === '/' ? '' : targetPath.substring(1).replace(/\/$/, '');
+            fetchFolderContents(apiPath);
+        }
+
+        function toggleInclusion(checkbox, path, type) {
+            if (checkbox.checked) {
+                INCLUDE_PATTERNS.add(path);
+            } else {
+                INCLUDE_PATTERNS.delete(path);
+                
+                // If it's a folder, recursively remove all child patterns
+                if (type === 'directory') {
+                    const patternsToDelete = Array.from(INCLUDE_PATTERNS).filter(p => p.startsWith(path + '/'));
+                    patternsToDelete.forEach(p => INCLUDE_PATTERNS.delete(p));
+                }
+            }
+            document.getElementById('statusMessage').textContent = `Changes detected: ${INCLUDE_PATTERNS.size} items selected for sync. Click 'Save' to apply.`;
+            // Re-render the current view to reflect changes
+            fetchFolderContents(FOLDER_PATH === '/' ? '' : FOLDER_PATH.substring(1));
+        }
+
+        /** Hypothetical call to a proxy server to fetch IGDB data securely */
+        async function fetchGameInfo(itemKey, gameName) {
+            const buttonId = `search-${itemKey.replace(/[^a-zA-Z0-9]/g, '_')}`;
+            const button = document.getElementById(buttonId);
+            const originalText = button.textContent;
+            button.textContent = 'Searching...';
+            button.disabled = true;
+
+            // IMPORTANT: The /api/fetch-game-info endpoint below MUST be implemented
+            // on your NAS/server to securely call the IGDB API using your private keys.
+            try {
+                const response = await fetch(`/api/fetch-game-info?title=${encodeURIComponent(gameName)}`);
+                if (!response.ok) throw new Error('Proxy server failed to fetch data.');
+
+                const gameData = await response.json();
+                
+                if (gameData && gameData.title) {
+                    gameCache[itemKey] = gameData;
+                } else {
+                    // Cache a failure to prevent re-search, using a placeholder
+                    gameCache[itemKey] = {
+                        title: `No Info Found for ${gameName}`,
+                        summary: 'Could not find game details. Try refining the folder name.',
+                        coverUrl: 'https://placehold.co/64x80/ef4444/ffffff?text=X',
+                    };
+                }
+
+                // Re-render the list to show the new data for this item
+                fetchFolderContents(FOLDER_PATH === '/' ? '' : FOLDER_PATH.substring(1));
+
+            } catch (error) {
+                console.error('IGDB Proxy Error:', error);
+                document.getElementById('statusMessage').innerHTML = `<span class="text-red-600">IGDB fetch failed (Proxy required/down).</span>`;
+                gameCache[itemKey] = {
+                        title: `API Error for ${gameName}`,
+                        summary: 'Check your proxy server and IGDB credentials.',
+                        coverUrl: 'https://placehold.co/64x80/fcd34d/000000?text=!',
+                    };
+                 // Re-render to show the error state
+                 fetchFolderContents(FOLDER_PATH === '/' ? '' : FOLDER_PATH.substring(1));
+            }
+        }
+
+
+        // --- 4. SAVING CHANGES ---
+
+        async function saveChanges() {
+            showLoading('Saving new .stignore patterns...');
+            
+            // 1. Build the new .stignore content
+            const newPatterns = [
+                "// Selective Sync Patterns generated by Visual Manager",
+                "// Everything marked with '!' will be synced. Everything else will be ignored.",
+                "",
+                // Add all explicitly included items
+                ...Array.from(INCLUDE_PATTERNS).map(path => `!/${path}`),
+                "",
+                "// Catch-all: Ignore everything not explicitly included (Must be the last rule!)",
+                "*"
+            ];
+            
+            const payload = { ignore: newPatterns };
+            
+            const result = await syncthingFetch(`db/ignores?folder=${FOLDER_ID}`, 'POST', payload);
+
+            if (result) {
+                document.getElementById('statusMessage').innerHTML = `<span class="text-green-600 font-bold">Successfully updated .stignore! ${INCLUDE_PATTERNS.size} items selected for sync.</span>`;
+            } else {
+                document.getElementById('statusMessage').innerHTML = `<span class="text-red-600 font-bold">Failed to save .stignore. See console for error.</span>`;
+            }
+            hideLoading();
+        }
+
+        // Run initialization on load
+        window.onload = function() {
+            // The loading/spinner styles are already embedded in the <style> block now.
+            document.getElementById('manager-panel').classList.add('hidden');
+        };
+
+    </script>
+</body>
+</html>
